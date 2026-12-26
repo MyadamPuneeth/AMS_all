@@ -1,0 +1,17 @@
+import assert from 'node:assert/strict';
+import { runtimeEnvironment } from './demo.mjs';
+const config = { databaseUrl: 'postgresql://ams_app:example@127.0.0.1:5432/ams', caFile: 'certificate', sessionSecret: 'session', handoffKey: 'handoff', smtp: { username: 'test@gmail.com', password: 'private' } };
+const origins = ['https://academy.example', 'https://platform.example', 'https://mobile.example'];
+const env = runtimeEnvironment(config, origins, { app: 'user-app' }, { Path: 'system-path', SYSTEMROOT: 'Windows', MIGRATION_DATABASE_URL: 'owner-secret', PLATFORM_OWNER_PASSWORD: 'owner-password', DEV_AUTH: 'true', SUPABASE_URL: 'unwanted', SMTP_PASSWORD: 'stale' });
+assert.equal(env.Path, 'system-path');
+assert.equal(env.NODE_ENV, 'production');
+assert.equal(env.DEV_AUTH, 'false');
+assert.equal(env.MIGRATION_DATABASE_URL, undefined);
+assert.equal(env.PLATFORM_OWNER_PASSWORD, undefined);
+assert.equal(env.SUPABASE_URL, undefined);
+assert.equal(env.SMTP_PASSWORD, 'private');
+assert.equal(env.DATABASE_URL, config.databaseUrl + '?sslmode=verify-full');
+assert.equal(env.WEB_ORIGINS, origins.join(','));
+assert.equal(env.MOBILE_APP_ORIGIN, origins[2]);
+assert.throws(() => runtimeEnvironment({ ...config, databaseUrl: 'postgresql://ams_app@remote.example/ams' }, origins, { app: 'user-app' }));
+console.log('Demo runtime isolation checks passed.');
