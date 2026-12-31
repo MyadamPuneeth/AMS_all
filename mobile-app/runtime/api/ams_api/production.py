@@ -20,8 +20,14 @@ def validate_production() -> None:
             raise RuntimeError("WEB_ORIGINS must contain exact HTTPS origins, without paths or wildcards.")
     for key in ("USER_APP_ORIGIN", "MOBILE_APP_ORIGIN", "PLATFORM_APP_ORIGIN"):
         if os.getenv(key) not in origins: raise RuntimeError(f"{key} must be included in WEB_ORIGINS.")
-    directory = Path(os.getenv("FRONTEND_DIST", ""))
-    if not os.getenv("FRONTEND_DIST") or not (directory / "index.html").is_file():
+    validate_frontend_dist()
+
+
+def validate_frontend_dist(*, required: bool = False) -> None:
+    directory = os.getenv("FRONTEND_DIST")
+    if directory and (Path(directory) / "index.html").is_file():
+        return
+    if directory or required:
         raise RuntimeError("FRONTEND_DIST must contain a built frontend index.html.")
 
 

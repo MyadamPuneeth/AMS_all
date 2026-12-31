@@ -10,8 +10,6 @@ AMS is a multi-academy table tennis management platform. The first completed fou
 
 ## Run locally
 
-For temporary remote demo links hosted on this laptop, use the [laptop demo setup](infra/DEMO.md). It runs all three built portals with production authentication, existing PostgreSQL data, and Gmail email.
-
 Requirements: Node.js 22.12 or later, Python 3.12 or later, and the configured local PostgreSQL service.
 
 ```powershell
@@ -57,3 +55,22 @@ npm run contracts
 ```
 
 `npm run build` type-checks and builds the frontend. `npm test` runs the FastAPI pytest suite against an isolated PostgreSQL database. `npm run contracts` regenerates and validates the FastAPI OpenAPI client contract.
+
+## Vercel release setup
+
+Connect each portal repository to its own Vercel project. The project uses Vite for static files and a FastAPI service for same-origin `/api` traffic. Use stable, assigned HTTPS URLs for each portal in preview and production. Verify routing in the user app preview before promoting the three portals. [Vercel Services routing](https://vercel.com/docs/services/routing)
+
+| Setting | Value |
+|---|---|
+| Runtime safeguards | Set `NODE_ENV=production` and `DEV_AUTH=false` in preview and production. Leave `FRONTEND_DIST` unset when Vercel serves the frontend. |
+| Database | Use a restricted `ams_app` `DATABASE_URL` with `sslmode=verify-full`. Start with a direct connection URL and test pooled connections under load before adopting them. Provision a separate preview database with synthetic data. |
+| Auth and origins | Set `PLATFORM_SESSION_SECRET` and `CREDENTIAL_HANDOFF_KEY` to stable secrets of at least 32 characters. Share the keys across portals within each environment and use separate preview and production keys. Set `USER_APP_ORIGIN`, `MOBILE_APP_ORIGIN`, and `PLATFORM_APP_ORIGIN` to the exact URLs and list all three in `WEB_ORIGINS`. |
+| Email | Set `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURITY` and `SMTP_FROM`, plus `SMTP_USERNAME` and `SMTP_PASSWORD` for an authenticated relay. Use a TLS-enabled test mail sink in preview and dedicated credentials in production. |
+
+Run `node runtime/scripts/provision-production-database.mjs` with the direct `MIGRATION_DATABASE_URL` and separate owner bootstrap credentials outside Vercel. Let the provisioning script create `ams_app` through SQL to preserve its restricted privileges. Check the migrated environment with cross-academy read and write tests before admitting users. [Neon roles and permissions](https://neon.com/docs/reference/compatibility#roles-and-permissions) · [Neon connection pooling](https://neon.com/docs/connect/connection-pooling)
+
+The pinned asyncpg driver does not implement PostgreSQL channel binding. Use the direct Neon runtime URL in the form `postgresql://ams_app:<password>@<host>/<database>?sslmode=verify-full` when your policy permits certificate and hostname verified TLS without channel binding. The application rejects an explicit `channel_binding` option. An environment that requires channel binding needs a compatible driver before rollout. [Neon secure connection guidance](https://neon.com/docs/connect/connect-securely)
+
+Staff invitation links open the academy portal. Recipients need an existing account with the invited email address, then sign in and confirm acceptance. An invitation adds academy access to that account. Account provisioning is a separate step.
+
+Record the deployed commit IDs, schema version, acceptance checks and rollback targets. Consult the [AMS production migration and rollout plan](../.codex/generated_docs/ams-vercel-production-plan.md) in the workspace for the release checklist and recovery procedure.

@@ -1,6 +1,10 @@
 import asyncio
 import importlib
+import runpy
 import ssl
+from email.message import EmailMessage
+from pathlib import Path
+from unittest.mock import MagicMock
 
 import pytest
 from fastapi import FastAPI
@@ -10,7 +14,7 @@ from ams_api.auth import AuthService
 from ams_api.database import Database, database_url
 from ams_api.errors import ApiError
 from ams_api.mail import Mailer
-from ams_api.production import FrontendFiles, validate_production
+from ams_api.production import FrontendFiles, validate_frontend_dist, validate_production
 
 
 @pytest.fixture
@@ -40,6 +44,17 @@ def test_production_settings_fail_closed(production_env, monkeypatch):
         with monkeypatch.context() as change:
             change.setenv(key, value)
             with pytest.raises(RuntimeError): validate_production()
+    monkeypatch.delenv("FRONTEND_DIST")
+    validate_production()
+    with pytest.raises(RuntimeError, match="FRONTEND_DIST"):
+        validate_frontend_dist(required=True)
+
+
+def test_vercel_entrypoint_requires_production(monkeypatch):
+    monkeypatch.delenv("NODE_ENV", raising=False)
+    entrypoint = Path(__file__).resolve().parents[1] / "vercel_app.py"
+    with pytest.raises(RuntimeError, match="Vercel entrypoint requires NODE_ENV=production"):
+        runpy.run_path(str(entrypoint))
 
 
 def test_cookie_auth_without_supabase_rejects_bearer(production_env, monkeypatch):
@@ -60,18 +75,62 @@ def test_database_uses_verified_tls(production_env, monkeypatch):
     context = captured["connect_args"]["ssl"]
     assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
     assert "sslmode" not in captured["url"] and captured["url"].startswith("postgresql+asyncpg://")
+    with monkeypatch.context() as change:
+        change.setenv("DATABASE_URL", "postgresql://ams_app:password@database.example/ams?sslmode=verify-full&channel_binding=require")
+        with pytest.raises(RuntimeError, match="does not support channel_binding"):
+            database_url()
     for mode in ("disable", "require", "verify-ca", ""):
         monkeypatch.setenv("DATABASE_URL", "postgresql://ams_app:password@host/ams" + (f"?sslmode={mode}" if mode else ""))
         with pytest.raises(RuntimeError, match="verify-full"): database_url()
 
 
 def test_mail_configuration_without_sending(production_env, monkeypatch):
-    Mailer()  # Construction performs no network access and sends no message.
+    monkeypatch.delenv("SMTP_FROM")
+    assert Mailer().sender == "test@example.com"
     monkeypatch.delenv("SMTP_PASSWORD")
     with pytest.raises(RuntimeError, match="Gmail requires"): Mailer()
+    monkeypatch.setenv("SMTP_HOST", "smtp.example.com")
+    with pytest.raises(RuntimeError, match="both SMTP_USERNAME and SMTP_PASSWORD"): Mailer()
     monkeypatch.setenv("SMTP_PASSWORD", "test-only-app-password")
     monkeypatch.setenv("SMTP_SECURITY", "none")
     with pytest.raises(RuntimeError, match="requires TLS"): Mailer()
+
+
+@pytest.mark.parametrize("security", ["ssl", "starttls"])
+@pytest.mark.parametrize("accepted", [True, False])
+def test_smtp_verifies_certificates(production_env, monkeypatch, security, accepted):
+    import ams_api.mail as module
+
+    def handshake(context):
+        assert context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED
+        if not accepted:
+            raise ssl.SSLCertVerificationError("untrusted mail server")
+
+    connection = MagicMock()
+    client = connection.__enter__.return_value
+
+    def connect(host, port, *, timeout, context=None):
+        if security == "ssl":
+            handshake(context)
+        return connection
+
+    if security == "starttls":
+        client.starttls.side_effect = handshake
+        monkeypatch.setattr(module.smtplib, "SMTP", connect)
+    else:
+        monkeypatch.setattr(module.smtplib, "SMTP_SSL", connect)
+    monkeypatch.setenv("SMTP_SECURITY", security)
+    message = EmailMessage()
+    mailer = Mailer()
+    if accepted:
+        mailer._send(message)
+        client.login.assert_called_once_with(mailer.username, mailer.password)
+        client.send_message.assert_called_once_with(message)
+    else:
+        with pytest.raises(ssl.SSLCertVerificationError):
+            mailer._send(message)
+        client.login.assert_not_called()
+        client.send_message.assert_not_called()
 
 
 def test_spa_routes_do_not_hide_api_or_asset_errors(tmp_path):
@@ -94,6 +153,7 @@ def test_spa_routes_do_not_hide_api_or_asset_errors(tmp_path):
 def test_production_routes_and_secure_cookies(production_env, monkeypatch):
     # Reload import-time production settings; restore them for the existing tests.
     import ams_api.main as module
+    monkeypatch.delenv("FRONTEND_DIST")
     class DB:
         async def verify_runtime_role(self): pass
         async def close(self): pass

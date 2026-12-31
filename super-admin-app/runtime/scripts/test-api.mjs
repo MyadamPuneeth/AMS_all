@@ -1,6 +1,9 @@
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
+import { access } from 'node:fs/promises';
+import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
+import { pathToFileURL } from 'node:url';
 import { bootstrapPlatformOwner, embedded, migrate, seed } from './database.mjs';
 import exitHook from 'async-exit-hook';
 
@@ -10,6 +13,13 @@ for (const event of ['beforeExit', 'message', 'exit', 'SIGHUP', 'SIGINT', 'SIGTE
 
 const port = 56000 + Math.floor(Math.random() * 1000);
 const directory = resolve(`.local/integration-${Date.now()}`);
+let pgCtl;
+if (process.platform === 'win32') {
+  const fromEmbedded = createRequire(import.meta.resolve('embedded-postgres'));
+  const binaries = fromEmbedded.resolve(`@embedded-postgres/windows-${process.arch}`);
+  ({ pg_ctl: pgCtl } = await import(pathToFileURL(binaries).href));
+  await access(pgCtl);
+}
 const db = await embedded({ port, directory });
 try {
   await migrate(db.adminUrl);
@@ -25,12 +35,12 @@ try {
     env: { ...process.env, UV_CACHE_DIR: resolve('.local/uv-cache'), PYTHONPATH: resolve('runtime/api'), DATABASE_URL: db.appUrl, NODE_ENV: 'test', DEV_AUTH: 'true', CREDENTIAL_HANDOFF_KEY: 'test-handoff-key-with-at-least-32-characters' },
   });
   const [code] = await once(child, 'exit');
-  process.exitCode = code || 0;
+  process.exitCode = code ?? 1;
 } finally {
-  if (process.platform === 'win32') {
+  if (pgCtl) {
     // Graceful pg_ctl avoids embedded-postgres's Windows taskkill pipe hang.
-    const stop = spawn(resolve('node_modules/@embedded-postgres/windows-x64/native/bin/pg_ctl.exe'), ['-D', directory, '-m', 'fast', '-w', 'stop'], { stdio: 'inherit', windowsHide: true });
+    const stop = spawn(pgCtl, ['-D', directory, '-m', 'fast', '-w', 'stop'], { stdio: 'inherit', windowsHide: true });
     const [code] = await once(stop, 'exit');
-    if (code !== 0) process.exitCode = code;
+    if (code !== 0) process.exitCode = code ?? 1;
   } else await db.server.stop();
 }

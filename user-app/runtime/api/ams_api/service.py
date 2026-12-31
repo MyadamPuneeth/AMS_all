@@ -71,7 +71,7 @@ class AcademyService:
         # send to the server or include in Referer headers.
         invitation_id = await session.scalar(text('INSERT INTO "Invitation" (id, "academyId", email, roles, "allBranches", "branchIds", "tokenHash", "expiresAt") VALUES (gen_random_uuid(), :academy, :email, CAST(:roles AS "Role"[]), :all_branches, CAST(:branches AS uuid[]), :token_hash, :expires) RETURNING id'), {"academy": academy_id, "email": email, "roles": [role.value for role in input.roles], "all_branches": input.allBranches, "branches": [str(value) for value in input.branchIds], "token_hash": hashlib.sha256(token.encode()).hexdigest(), "expires": datetime.now(timezone.utc) + timedelta(days=7)})
         await self.audit(session, actor, academy_id, "invitation.created", f"Invited {email} as {', '.join(role.value for role in input.roles)}")
-        return {"id": invitation_id, "invitationUrl": f"{os.getenv('WEB_ORIGIN', 'http://localhost:5173')}/accept-invitation#{token}"}
+        return {"id": invitation_id, "invitationUrl": f"{os.getenv('USER_APP_ORIGIN', 'http://localhost:5173')}/accept-invitation#{token}"}
 
     async def me(self, actor: Identity):
         async with self.db.as_actor(actor) as session:

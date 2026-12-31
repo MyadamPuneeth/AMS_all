@@ -44,7 +44,7 @@ def test_smtp_credentials_delivery(monkeypatch, security, port):
 
 def test_missing_smtp_configuration(monkeypatch):
     monkeypatch.setenv("NODE_ENV", "test")
-    monkeypatch.setenv("SMTP_HOST", "smtp.gmail.com")
+    monkeypatch.setenv("SMTP_HOST", "")
     monkeypatch.setenv("SMTP_FROM", "")
     monkeypatch.setenv("SMTP_USERNAME", "")
     monkeypatch.setenv("SMTP_PASSWORD", "")
@@ -52,7 +52,8 @@ def test_missing_smtp_configuration(monkeypatch):
     monkeypatch.setattr(smtplib, "SMTP", smtp)
     with pytest.raises(RuntimeError, match="SMTP is not configured"):
         asyncio.run(Mailer().send_credentials("admin@example.test", "Academy", "admin", "temporary-pass"))
+    monkeypatch.setenv("SMTP_HOST", "smtp.gmail.com")
     monkeypatch.setenv("SMTP_USERNAME", "sender@example.test")
-    with pytest.raises(RuntimeError, match="Google app password"):
-        asyncio.run(Mailer().send_credentials("admin@example.test", "Academy", "admin", "temporary-pass"))
+    with pytest.raises(RuntimeError, match="app password"):
+        Mailer()
     smtp.assert_not_called()

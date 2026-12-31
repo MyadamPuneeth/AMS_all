@@ -37,6 +37,40 @@ async function openPage(page, name) {
   await page.locator('.page-view').evaluate(element => Promise.all(element.getAnimations().map(animation => animation.finished)));
 }
 
+test('staff invitation survives sign-in and opens the invited academy', async ({ page }) => {
+  await mockApp(page);
+  const token = 'a'.repeat(64);
+  let signedIn = false;
+  let accepted = false;
+  await page.route('**/api/auth/password/sign-in', async route => {
+    signedIn = true;
+    await route.fulfill({ status: 204 });
+  });
+  await page.route('**/api/me', async route => {
+    if (!signedIn) return route.fulfill({ status: 401 });
+    const membership = { id: 'member-1', roles: ['ADMIN'], active: true, allBranches: true, branchIds: [] };
+    const workspaces = [{ academy: { id: branchId, name: 'Existing academy', timezone: 'Asia/Kolkata' }, membership }];
+    if (accepted) workspaces.push({ academy: { id: academyId, name: 'Invited academy', timezone: 'Asia/Kolkata' }, membership });
+    await route.fulfill({ json: { id: 'user-1', name: 'Test User', email: 'test@example.test', passwordChangeRequired: false, workspaces } });
+  });
+  await page.route('**/api/invitations/accept', async route => {
+    expect(route.request().postDataJSON()).toEqual({ token });
+    accepted = true;
+    await route.fulfill({ json: { academyId } });
+  });
+
+  await page.goto(`/accept-invitation#${token}`);
+  await expect(page.getByRole('heading', { name: 'Sign in to accept your invitation' })).toBeVisible();
+  await page.getByLabel('Username').fill('test.user');
+  await page.getByLabel('Password', { exact: true }).fill('temporary-pass-123');
+  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await expect(page.getByText('test@example.test')).toBeVisible();
+  expect(accepted).toBe(false);
+  await page.getByRole('button', { name: 'Accept invitation' }).click();
+  await expect(page).toHaveURL('/');
+  await expect(page.getByText('Invited academy', { exact: true })).toBeVisible();
+});
+
 test('all administrator screens fit their viewports and keep page navigation in history', async ({ page }, testInfo) => {
   await mockApp(page);
   const errors = [];

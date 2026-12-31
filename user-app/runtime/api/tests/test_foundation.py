@@ -1,6 +1,7 @@
 import asyncio
 import os
 from concurrent.futures import ThreadPoolExecutor
+from decimal import Decimal
 from urllib.parse import urlparse
 
 import asyncpg
@@ -97,10 +98,15 @@ class TestFoundation:
         assert request(client, f"/api/academies/{ACADEMY}/invitations/{invitation['id']}/revoke", tokens["admin"], "POST")[0] == 204
         assert request(client, "/api/invitations/accept", tokens["recipient"], "POST", {"token": token})[0] == 409
 
-    def test_07_single_use_invitation(self, client, tokens):
+    def test_07_single_use_invitation(self, client, tokens, monkeypatch):
+        monkeypatch.setenv("USER_APP_ORIGIN", "https://user-preview.example")
+        monkeypatch.setenv("WEB_ORIGIN", "https://legacy.example")
         body = {"email": "priya@example.test", "roles": ["COACH"], "allBranches": False, "branchIds": [BRANCH]}
         _, invitation = request(client, f"/api/academies/{ACADEMY}/invitations", tokens["admin"], "POST", body)
-        token = urlparse(invitation["invitationUrl"]).fragment
+        url = urlparse(invitation["invitationUrl"])
+        assert (url.scheme, url.netloc, url.path) == ("https", "user-preview.example", "/accept-invitation")
+        assert not url.query
+        token = url.fragment
         assert request(client, "/api/invitations/accept", tokens["coach"], "POST", {"token": token})[0] == 409
         with ThreadPoolExecutor(max_workers=2) as pool:
             outcomes = list(pool.map(lambda _: request(client, "/api/invitations/accept", tokens["recipient"], "POST", {"token": token})[0], range(2)))
@@ -270,3 +276,56 @@ class TestFoundation:
         assert any(item["branchId"] == BRANCH for item in summary["branchDistribution"])
         assert request(client, f"/api/academies/{ACADEMY}/expenses/{expense['id']}", tokens["admin"], "DELETE")[0] == 204
         assert request(client, f"/api/academies/{ACADEMY}/payments/{paid['id']}", tokens["admin"], "DELETE")[0] == 204
+
+    def test_17_branch_revenue_uses_invoice_month_and_saved_branch(self, client, tokens):
+        path = f"/api/academies/{ACADEMY}/branch-revenue"
+        assert request(client, f"{path}?month=2026-09-02", tokens["admin"])[0] == 400
+        assert request(client, f"{path}?month=2026-09-01", tokens["coach"])[0] == 403
+        assert request(client, f"/api/academies/{OTHER}/branch-revenue?month=2026-09-01", tokens["admin"])[0] == 403
+
+        _, branch = request(client, f"/api/academies/{ACADEMY}/branches", tokens["admin"], "POST", {"name": "New revenue branch", "city": "Pune", "address": "Test road"})
+        _, athlete = request(client, f"/api/academies/{ACADEMY}/athletes", tokens["admin"], "POST", {"name": "Moving athlete", "homeBranchId": None, "monthlyFee": 100})
+        sept = f"{path}?month=2026-09-01"
+        october = f"{path}?month=2026-10-01"
+        def revenue(url, branch_id):
+            items = request(client, url, tokens["admin"])[1]
+            return next((Decimal(item["revenue"]) for item in items if item["branchId"] == branch_id), Decimal(0))
+        sept_unassigned = revenue(sept, None)
+        october_unassigned = revenue(october, None)
+        october_new = revenue(october, branch["id"])
+
+        generated = request(client, f"/api/academies/{ACADEMY}/invoices/generate", tokens["admin"], "POST", {"billingMonth": "2026-09-01", "dueDate": "2026-09-10"})[1]
+        old_invoice = next(item for item in generated if item["athleteId"] == athlete["id"])
+        assert old_invoice["branchId"] is None
+        _, late = request(client, f"/api/academies/{ACADEMY}/payments", tokens["admin"], "POST", {"invoiceId": old_invoice["id"], "athleteId": athlete["id"], "kind": "FEE", "amount": 40, "paidOn": "2026-10-04", "method": "UPI"})
+        assert late["branchId"] is None
+        assert request(client, f"/api/academies/{ACADEMY}/payments", tokens["admin"], "POST", {"invoiceId": old_invoice["id"], "athleteId": athlete["id"], "kind": "FEE", "amount": 20, "paidOn": "2026-10-06", "method": "CASH"})[0] == 201
+        for amount in (10, 5):
+            assert request(client, f"/api/academies/{ACADEMY}/payments/{late['id']}/refunds", tokens["admin"], "POST", {"amount": amount, "refundedOn": "2026-11-01", "reason": "Correction"})[0] == 201
+        assert revenue(sept, None) - sept_unassigned == Decimal(45)
+        assert revenue(october, None) == october_unassigned
+
+        update = {"homeBranchId": branch["id"], "monthlyFee": 100}
+        assert request(client, f"/api/academies/{ACADEMY}/athletes/{athlete['id']}", tokens["admin"], "PATCH", update)[0] == 200
+        regenerated = request(client, f"/api/academies/{ACADEMY}/invoices/generate", tokens["admin"], "POST", {"billingMonth": "2026-09-01", "dueDate": "2026-09-10"})[1]
+        assert next(item for item in regenerated if item["id"] == old_invoice["id"])["branchId"] is None
+        generated = request(client, f"/api/academies/{ACADEMY}/invoices/generate", tokens["admin"], "POST", {"billingMonth": "2026-10-01", "dueDate": "2026-10-10"})[1]
+        new_invoice = next(item for item in generated if item["athleteId"] == athlete["id"])
+        assert new_invoice["branchId"] == branch["id"]
+        _, new_payment = request(client, f"/api/academies/{ACADEMY}/payments", tokens["admin"], "POST", {"invoiceId": new_invoice["id"], "athleteId": athlete["id"], "kind": "FEE", "amount": 60, "paidOn": "2026-11-03", "method": "UPI"})
+        assert new_payment["branchId"] == branch["id"]
+        assert request(client, f"/api/academies/{ACADEMY}/payments", tokens["admin"], "POST", {"kind": "AD_HOC", "branchId": branch["id"], "amount": 30, "paidOn": "2026-10-20", "method": "CASH"})[0] == 201
+        assert revenue(october, branch["id"]) - october_new == Decimal(90)
+        assert revenue(sept, None) - sept_unassigned == Decimal(45)
+
+        _, legacy = request(client, f"/api/academies/{ACADEMY}/athletes", tokens["admin"], "POST", {"name": "Already invoiced athlete", "homeBranchId": None, "monthlyFee": 100})
+        generated = request(client, f"/api/academies/{ACADEMY}/invoices/generate", tokens["admin"], "POST", {"billingMonth": "2026-10-01", "dueDate": "2026-10-10"})[1]
+        legacy_invoice = next(item for item in generated if item["athleteId"] == legacy["id"])
+        assert legacy_invoice["branchId"] is None
+        assert request(client, f"/api/academies/{ACADEMY}/athletes/{legacy['id']}", tokens["admin"], "PATCH", update)[0] == 200
+        regenerated = request(client, f"/api/academies/{ACADEMY}/invoices/generate", tokens["admin"], "POST", {"billingMonth": "2026-10-01", "dueDate": "2026-10-10"})[1]
+        assert next(item for item in regenerated if item["id"] == legacy_invoice["id"])["branchId"] is None
+        assert request(client, f"/api/academies/{ACADEMY}/payments", tokens["admin"], "POST", {"invoiceId": legacy_invoice["id"], "athleteId": legacy["id"], "kind": "FEE", "amount": 25, "paidOn": "2026-11-04", "method": "CASH"})[0] == 201
+        assert revenue(october, None) - october_unassigned == Decimal(25)
+        assert revenue(october, branch["id"]) - october_new == Decimal(90)
+        assert request(client, f"{path}?month=2028-01-01", tokens["admin"])[1] == []
